@@ -1,0 +1,19 @@
+cff-version: 1.2.0
+message: "If you use pre-merge-gate in your work, please cite it using the metadata from this file."
+type: software
+title: "pre-merge-gate"
+abstract: "Zero-dependency Python 3.10+ read-only pre-merge gate: commit/tree-SHA verified local CI receipts and GitHub branch-protection checks."
+version: "0.1.0"
+date-released: "2026-12-29"
+authors:
+  - name: "Meltonia LLC"
+license: MIT
+repository-code: "https://github.com/meltoniallc/pre-merge-gate"
+url: "https://www.meltonia.com"
+keywords:
+  - branch-protection
+  - ci-cd
+  - devtools
+  - github-actions
+  - pre-merge
+  - zero-dependencies

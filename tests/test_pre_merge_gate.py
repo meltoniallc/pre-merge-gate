@@ -8,6 +8,8 @@ import io
 import json
 import os
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -101,8 +103,8 @@ def green_world():
             {"jobs": [_job(), _job("notify", "skipped", None, 0)]}
         ],
         f"repos/{REPO}/actions/runs/20/jobs?per_page=100": [{"jobs": [_job()]}],
-        f"repos/{REPO}/commits/{HEAD}/status": {"statuses": []},
-        f"repos/{REPO}/commits/{MAIN}/status": {"statuses": []},
+        f"repos/{REPO}/commits/{HEAD}/status?per_page=100": {"statuses": []},
+        f"repos/{REPO}/commits/{MAIN}/status?per_page=100": {"statuses": []},
     }
 
 
@@ -313,11 +315,122 @@ class PreMergeGateTest(unittest.TestCase):
 
     def test_commit_status_failure_and_ignore(self):
         world = green_world()
-        world[f"repos/{REPO}/commits/{HEAD}/status"] = {
+        world[f"repos/{REPO}/commits/{HEAD}/status?per_page=100"] = {
             "statuses": [{"context": "example/legacy-ci", "state": "error"}]
         }
         self.assertEqual(run_gate(world)[0], 1)
         self.assertEqual(run_gate(world, "--ignore-status-context", "example/")[0], 0)
+
+    def test_commit_statuses_pagination_reads_beyond_first_page(self):
+        world = green_world()
+        page1 = {
+            "statuses": [
+                {"context": f"check-{i}", "state": "success"} for i in range(30)
+            ]
+        }
+        page2_fail = {
+            "statuses": [
+                {"context": "check-31", "state": "success"},
+                {"context": "late/security", "state": "failure"},
+            ]
+        }
+        world[f"repos/{REPO}/commits/{HEAD}/status?per_page=100"] = [page1, page2_fail]
+        code, line = run_gate(world)
+        self.assertEqual(code, 1, line)
+        self.assertIn("status 'late/security' is failure", line)
+
+        code_ign, line_ign = run_gate(world, "--ignore-status-context", "late/")
+        self.assertEqual(code_ign, 0, line_ign)
+
+        # Verify gh_api passes --paginate --slurp for the paginated status endpoint
+        with mock.patch.object(gate.subprocess, "run") as mock_run:
+            mock_run.return_value = mock.MagicMock(
+                returncode=0, stdout='[{"statuses":[]}]', stderr=""
+            )
+            gate.gh_api(f"repos/{REPO}/commits/{HEAD}/status?per_page=100")
+            argv = mock_run.call_args.args[0]
+            self.assertIn("--paginate", argv)
+            self.assertIn("--slurp", argv)
+
+    def test_parallel_actions_and_evaluate_preserve_deterministic_order(self):
+        world = green_world()
+        # Add 3 concurrent workflows on head with reverse arrival order
+        world[f"repos/{REPO}/actions/runs?head_sha={HEAD}&per_page=100"] = [
+            {
+                "workflow_runs": [
+                    _run(103, HEAD, name="Zeta", event="pull_request", wf=3),
+                    _run(101, HEAD, name="Alpha", event="pull_request", wf=1),
+                    _run(102, HEAD, name="Middle", event="pull_request", wf=2),
+                ]
+            }
+        ]
+        world[f"repos/{REPO}/actions/runs/101/jobs?per_page=100"] = [
+            {"jobs": [_job("alpha-job", conclusion="failure")]}
+        ]
+        world[f"repos/{REPO}/actions/runs/102/jobs?per_page=100"] = [
+            {"jobs": [_job("middle-job", conclusion="success")]}
+        ]
+        world[f"repos/{REPO}/actions/runs/103/jobs?per_page=100"] = [
+            {"jobs": [_job("zeta-job", conclusion="failure")]}
+        ]
+        world[f"repos/{REPO}/commits/{HEAD}/status?per_page=100"] = {
+            "statuses": [{"context": "head/lint", "state": "error"}]
+        }
+        world[f"repos/{REPO}/commits/{MAIN}/status?per_page=100"] = {
+            "statuses": [{"context": "main/deploy", "state": "failure"}]
+        }
+
+        head_base_barrier = threading.Barrier(2)
+        run_jobs_barrier = threading.Barrier(3)
+        lock = threading.Lock()
+        active = 0
+        max_active = 0
+
+        def api(path):
+            nonlocal active, max_active
+            with lock:
+                active += 1
+                if active > max_active:
+                    max_active = active
+            try:
+                if path in (
+                    f"repos/{REPO}/commits/{HEAD}/status?per_page=100",
+                    f"repos/{REPO}/commits/{MAIN}/status?per_page=100",
+                ):
+                    head_base_barrier.wait(timeout=5.0)
+                if path in (
+                    f"repos/{REPO}/actions/runs/101/jobs?per_page=100",
+                    f"repos/{REPO}/actions/runs/102/jobs?per_page=100",
+                    f"repos/{REPO}/actions/runs/103/jobs?per_page=100",
+                ):
+                    run_jobs_barrier.wait(timeout=5.0)
+                    if path.endswith("/101/jobs?per_page=100"):
+                        time.sleep(0.03)
+                if path not in world:
+                    raise gate.GateError(f"unexpected path {path}")
+                return copy.deepcopy(world[path])
+            finally:
+                with lock:
+                    active -= 1
+
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = gate.main(
+                ["--repo", REPO, "--pr", "7", "--expect-head", HEAD[:12]], api=api
+            )
+        line = out.getvalue().strip()
+        self.assertEqual(code, 1, line)
+        self.assertGreaterEqual(max_active, 2)
+        # Verify exact deterministic ordering: Alpha before Zeta, head before main
+        idx_alpha = line.index("head: Alpha#101 job 'alpha-job' failure")
+        idx_zeta = line.index("head: Zeta#103 job 'zeta-job' failure")
+        idx_head_status = line.index("head: status 'head/lint' is error")
+        idx_main_status = line.index(
+            f"main@{MAIN[:8]}: status 'main/deploy' is failure"
+        )
+        self.assertLess(idx_alpha, idx_zeta)
+        self.assertLess(idx_zeta, idx_head_status)
+        self.assertLess(idx_head_status, idx_main_status)
 
     def test_api_error_is_exit_2(self):
         world = green_world()
@@ -444,8 +557,8 @@ class LocalCiPreMergeGateTest(unittest.TestCase):
                 "commit": {"tree": {"sha": MAIN_TREE}},
             },
             f"repos/{repo}/compare/{MAIN}...{HEAD}": {"behind_by": 0, "ahead_by": 1},
-            f"repos/{repo}/commits/{HEAD}/status": {"statuses": []},
-            f"repos/{repo}/commits/{MAIN}/status": {"statuses": []},
+            f"repos/{repo}/commits/{HEAD}/status?per_page=100": {"statuses": []},
+            f"repos/{repo}/commits/{MAIN}/status?per_page=100": {"statuses": []},
         }
 
     def _run(self, world, repo: str, *extra):
@@ -792,6 +905,83 @@ class LocalCiPreMergeGateTest(unittest.TestCase):
             gate.gh_api("repos/acme/widgets/pulls/7")
             argv = mock_run.call_args.args[0]
             self.assertEqual(argv[-2:], ["--", "repos/acme/widgets/pulls/7"])
+
+    def test_strict_boolean_receipt_fields_reject_integers(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            receipts = Path(tmp)
+            self._write_local_ci(
+                receipts,
+                HEAD,
+                full=1,
+                skip_tests=0,
+                worktree_clean=1,
+            )
+            self._write_local_ci(receipts, MAIN)
+            code, line = self._run(
+                self._local_world(),
+                REPO,
+                "--local-ci",
+                "--local-ci-receipts",
+                str(receipts),
+            )
+            self.assertEqual(code, 1, line)
+            self.assertIn("local receipt full=1, needs True", line)
+            self.assertIn("local receipt skip_tests=0, needs False", line)
+            self.assertIn("local receipt worktree_clean=1, needs True", line)
+
+    def test_read_json_rejects_ancestor_symlink_fifo_and_oversized_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+
+            # Oversized receipt rejected fail-closed
+            big_root = base / "big-root"
+            big_folder = big_root / HEAD
+            big_folder.mkdir(parents=True)
+            big_file = big_folder / "receipt.json"
+            big_file.write_bytes(b'{"schema":"x","pad":"' + (b"a" * 64) + b'"}')
+            with mock.patch.object(gate, "MAX_RECEIPT_BYTES", 32):
+                self.assertIsNone(gate._read_json(big_file, root=big_root))
+
+            # FIFO (named pipe) rejected immediately without hanging on POSIX
+            if hasattr(os, "mkfifo"):
+                fifo_root = base / "fifo-root"
+                fifo_folder = fifo_root / HEAD
+                fifo_folder.mkdir(parents=True)
+                fifo_path = fifo_folder / "receipt.json"
+                os.mkfifo(fifo_path)
+                self.assertIsNone(gate._read_json(fifo_path, root=fifo_root))
+                self.assertIsNone(gate._read_json(fifo_path))
+
+            # Ancestor symlink rejected even when leaf receipt.json is a regular file
+            real_parent = base / "real-parent"
+            real_root = real_parent / "local-ci"
+            self._write_local_ci(real_root, HEAD)
+            self._write_local_ci(real_root, MAIN)
+            sym_parent = base / "sym-parent"
+            symlink_created = False
+            if os.name == "posix":
+                os.symlink(real_parent, sym_parent)
+                symlink_created = True
+            else:
+                try:
+                    os.symlink(real_parent, sym_parent, target_is_directory=True)
+                    symlink_created = True
+                except OSError:
+                    symlink_created = False
+            if symlink_created:
+                aliased_root = sym_parent / "local-ci"
+                aliased_file = aliased_root / HEAD / "receipt.json"
+                self.assertIsNone(gate._read_json(aliased_file, root=aliased_root))
+                self.assertIsNone(gate._read_json(aliased_file))
+                code, line = self._run(
+                    self._local_world(),
+                    REPO,
+                    "--local-ci",
+                    "--local-ci-receipts",
+                    str(aliased_root),
+                )
+                self.assertEqual(code, 1, line)
+                self.assertIn("unsafe symlinked receipts root", line)
 
 
 if __name__ == "__main__":

@@ -42,11 +42,14 @@ Exit codes: 0 PASS, 1 FAIL, 2 usage or GitHub API error.
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import json
 import os
 import re
+import stat
 import subprocess  # nosec B404
 import sys
+import tempfile
 import urllib.parse
 from collections.abc import Callable, Iterable
 from pathlib import Path
@@ -58,6 +61,8 @@ DEFAULT_EVENTS = ("push", "pull_request", "pull_request_target")
 LOCAL_CI_SCHEMA = "pre_merge_gate.local_ci.v1"
 LOCAL_CI_JOB_SCHEMA = "pre_merge_gate.local_ci_job.v1"
 LOCAL_VERIFY_SCHEMA = "pre_merge_gate.local_verify.v1"
+MAX_RECEIPT_BYTES = 2 * 1024 * 1024
+MAX_API_WORKERS = 8
 
 SHA_PREFIX = re.compile(r"^[0-9a-f]{7,40}$")
 _SYNTHETIC_CHECK_URL = re.compile(r"/runs/\d+$")
@@ -253,21 +258,51 @@ def check_actions(
             latest[key] = run
     if not latest:
         return [f"no gate-relevant workflow runs for {_short(sha)}"], 0
-    problems: list[str] = []
-    passed_runs = 0
-    for run in sorted(latest.values(), key=lambda r: str(r.get("name"))):
+
+    sorted_runs = sorted(
+        latest.values(),
+        key=lambda r: (str(r.get("name")), str(r.get("event")), int(r.get("id") or 0)),
+    )
+    job_checks: list[tuple[int, str, dict[str, Any]]] = []
+    per_run_problems: dict[int, list[str]] = {}
+    for idx, run in enumerate(sorted_runs):
         label = f"{run.get('name')}#{run.get('id')} ({run.get('event')})"
         if run.get("status") != "completed":
-            problems.append(f"{label} still {run.get('status')}")
+            per_run_problems[idx] = [f"{label} still {run.get('status')}"]
         elif run.get("conclusion") == "skipped" and run.get("event") == "push":
-            problems.extend(_check_skipped_run(api, repo, run))
+            job_checks.append((idx, "skipped", run))
         elif run.get("conclusion") != "success":
-            problems.append(f"{label} concluded {run.get('conclusion')}")
+            per_run_problems[idx] = [f"{label} concluded {run.get('conclusion')}"]
         else:
-            run_problems = check_job_reality(api, repo, run)
-            problems.extend(run_problems)
-            if not run_problems:
-                passed_runs += 1
+            job_checks.append((idx, "success", run))
+
+    def _run_job_check(kind: str, run: dict[str, Any]) -> list[str]:
+        if kind == "skipped":
+            return _check_skipped_run(api, repo, run)
+        return check_job_reality(api, repo, run)
+
+    if len(job_checks) > 1:
+        with concurrent.futures.ThreadPoolExecutor(
+            max_workers=min(len(job_checks), MAX_API_WORKERS)
+        ) as pool:
+            futures = [
+                (idx, pool.submit(_run_job_check, kind, run))
+                for idx, kind, run in job_checks
+            ]
+            for idx, fut in futures:
+                per_run_problems[idx] = fut.result()
+    else:
+        for idx, kind, run in job_checks:
+            per_run_problems[idx] = _run_job_check(kind, run)
+
+    problems: list[str] = []
+    passed_runs = 0
+    success_indices = {idx for idx, kind, _ in job_checks if kind == "success"}
+    for idx in range(len(sorted_runs)):
+        run_problems = per_run_problems[idx]
+        problems.extend(run_problems)
+        if idx in success_indices and not run_problems:
+            passed_runs += 1
     if not problems and passed_runs == 0:
         problems.append(
             f"all gate-relevant workflow runs for {_short(sha)} were skipped"
@@ -275,34 +310,87 @@ def check_actions(
     return problems, passed_runs
 
 
-def _is_safe_receipt_path(path: Path, root: Path) -> bool:
-    if root.is_symlink():
-        return False
+def _normalize_temp_prefix(path: Path) -> Path:
+    """Resolve only the OS tempdir prefix (e.g. macOS /var -> /private/var) without following target symlinks."""
+    raw = Path(os.path.abspath(os.fspath(path)))
     try:
-        rel = path.relative_to(root)
+        raw_tmp = Path(os.path.abspath(tempfile.gettempdir()))
+        if raw.is_relative_to(raw_tmp):
+            return raw_tmp.resolve() / raw.relative_to(raw_tmp)
+    except OSError:
+        pass
+    return raw
+
+
+def _has_symlink_component(path: Path) -> bool:
+    """Return True if ``path`` or any existing ancestor is a symlink or Windows reparse point."""
+    norm = _normalize_temp_prefix(path)
+    for part in [*reversed(norm.parents), norm]:
+        try:
+            info = part.lstat()
+        except FileNotFoundError:
+            continue
+        except OSError:
+            return True
+        if stat.S_ISLNK(info.st_mode) or (
+            getattr(info, "st_file_attributes", 0) & 0x400
+        ):
+            return True
+    return False
+
+
+def _is_safe_receipt_path(path: Path, root: Path) -> bool:
+    if _has_symlink_component(root) or _has_symlink_component(path):
+        return False
+    norm_root = _normalize_temp_prefix(root)
+    norm_path = _normalize_temp_prefix(path)
+    try:
+        norm_path.relative_to(norm_root)
     except ValueError:
         return False
-    cur = root
-    for part in rel.parts:
-        cur = cur / part
-        if cur.is_symlink():
-            return False
     try:
-        resolved_root = root.resolve()
-        resolved_path = path.resolve()
+        resolved_root = norm_root.resolve()
+        resolved_path = norm_path.resolve()
     except OSError:
         return False
     return resolved_path.is_relative_to(resolved_root)
 
 
 def _read_json(path: Path, *, root: Path | None = None) -> dict[str, Any] | None:
-    if path.is_symlink():
+    if root is not None:
+        if not _is_safe_receipt_path(path, root):
+            return None
+    elif _has_symlink_component(path):
         return None
-    if root is not None and not _is_safe_receipt_path(path, root):
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_BINARY", 0)
+    )
+    fd = -1
+    try:
+        fd = os.open(path, flags)
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return None
+        if getattr(st, "st_file_attributes", 0) & 0x400:
+            return None
+        if st.st_size > MAX_RECEIPT_BYTES:
+            return None
+        with os.fdopen(fd, "rb") as fh:
+            fd = -1
+            raw = fh.read(MAX_RECEIPT_BYTES + 1)
+    except OSError:
+        return None
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    if len(raw) > MAX_RECEIPT_BYTES:
         return None
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+        data = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
         return None
     return data if isinstance(data, dict) else None
 
@@ -387,7 +475,7 @@ def check_local_receipts(
         raise GateError(
             f"invalid tree SHA for local receipt check: {expected_tree_sha!r}"
         )
-    if root.is_symlink():
+    if _has_symlink_component(root):
         return [f"unsafe symlinked receipts root {root}"], 0
     folder = root / sha
     gate_receipt = _read_json(folder / "receipt.json", root=root)
@@ -403,9 +491,14 @@ def check_local_receipts(
             "worktree_clean": True,
         }
         for key, value in expected.items():
-            if gate_receipt.get(key) != value:
+            got = gate_receipt.get(key)
+            if isinstance(value, bool):
+                matches = type(got) is bool and got is value
+            else:
+                matches = got == value
+            if not matches:
                 problems.append(
-                    f"local receipt {key}={gate_receipt.get(key)!r}, needs {value!r}"
+                    f"local receipt {key}={got!r}, needs {value!r}"
                 )
         tree_problems, recorded_tree = _check_tree_sha_field(
             gate_receipt,
@@ -463,9 +556,9 @@ def check_local_receipts(
 def check_statuses(api: Api, repo: str, sha: str, ignored: Iterable[str]) -> list[str]:
     """Every non-ignored commit-status context must be ``success``."""
     prefixes = tuple(ignored)
-    data = api(f"repos/{repo}/commits/{sha}/status")
+    data = api(f"repos/{repo}/commits/{sha}/status?per_page=100")
     problems = []
-    for status in data.get("statuses") or []:
+    for status in _pages(data, "statuses"):
         context = str(status.get("context", ""))
         if prefixes and context.startswith(prefixes):
             continue
@@ -519,6 +612,10 @@ def evaluate(api: Api, args: argparse.Namespace) -> tuple[bool, str]:
         if not SHA_PREFIX.match(expect_tree):
             raise GateError("--expect-tree must be 7-40 lowercase hex characters")
 
+    local_ci = bool(getattr(args, "local_ci", False))
+    verify_tree = bool(getattr(args, "verify_tree", False))
+    local_jobs = _normalize_local_jobs(getattr(args, "local_ci_job", None))
+
     pr = api(f"repos/{repo}/pulls/{number}")
     head = str(pr["head"]["sha"]).lower()
     if not _SHA40_RE.fullmatch(head):
@@ -529,12 +626,10 @@ def evaluate(api: Api, args: argparse.Namespace) -> tuple[bool, str]:
         # Nothing else matters if we would gate a different commit.
         return False, f"head is {_short(head)}, expected {expect[:8]}"
 
-    local_ci = bool(getattr(args, "local_ci", False))
-    verify_tree = bool(getattr(args, "verify_tree", False))
     head_tree_sha: str | None = None
-    if expect_tree is not None or (local_ci and verify_tree):
+    if expect_tree is not None:
         head_tree_sha = _fetch_commit_tree_sha(api, repo, head)
-        if expect_tree is not None and not head_tree_sha.startswith(expect_tree):
+        if not head_tree_sha.startswith(expect_tree):
             return (
                 False,
                 f"head tree is {_short(head_tree_sha)}, expected {expect_tree[:8]}",
@@ -562,6 +657,7 @@ def evaluate(api: Api, args: argparse.Namespace) -> tuple[bool, str]:
         raise GateError(f"invalid base branch SHA: {base_sha!r}")
 
     base_tree_sha: str | None = None
+    need_base_tree_fetch = False
     if local_ci and verify_tree:
         nested_tree = (
             branch.get("commit", {})
@@ -572,14 +668,7 @@ def evaluate(api: Api, args: argparse.Namespace) -> tuple[bool, str]:
         if isinstance(nested_tree, str) and _SHA40_RE.fullmatch(nested_tree.lower()):
             base_tree_sha = nested_tree.lower()
         else:
-            base_tree_sha = _fetch_commit_tree_sha(api, repo, base_sha)
-
-    compare = api(f"repos/{repo}/compare/{base_sha}...{head}")
-    behind = int(compare.get("behind_by") or 0)
-    if behind and state == "dirty":
-        reasons.append(f"behind {args.base} by {behind} with conflicts")
-    elif behind and args.require_up_to_date:
-        reasons.append(f"behind {args.base} by {behind} (--require-up-to-date)")
+            need_base_tree_fetch = True
 
     explicit_receipts = getattr(args, "local_ci_receipts", None)
     receipts_roots = (
@@ -587,37 +676,71 @@ def evaluate(api: Api, args: argparse.Namespace) -> tuple[bool, str]:
         if explicit_receipts is not None
         else default_receipts_dirs(repo)
     )
-    local_jobs = _normalize_local_jobs(getattr(args, "local_ci_job", None))
 
-    if local_ci:
-        head_problems, head_runs = _check_local_receipts_in_roots(
-            receipts_roots,
-            head,
-            local_jobs,
-            expected_tree_sha=head_tree_sha,
+    with concurrent.futures.ThreadPoolExecutor(max_workers=MAX_API_WORKERS) as pool:
+        f_compare = pool.submit(api, f"repos/{repo}/compare/{base_sha}...{head}")
+        f_head_tree = (
+            pool.submit(_fetch_commit_tree_sha, api, repo, head)
+            if (local_ci and verify_tree and head_tree_sha is None)
+            else None
         )
-    else:
-        head_problems, head_runs = check_actions(api, repo, head, args.event)
+        f_base_tree = (
+            pool.submit(_fetch_commit_tree_sha, api, repo, base_sha)
+            if need_base_tree_fetch
+            else None
+        )
+        f_head_actions = (
+            None
+            if local_ci
+            else pool.submit(check_actions, api, repo, head, args.event)
+        )
+        f_head_statuses = pool.submit(
+            check_statuses, api, repo, head, args.ignore_status_context
+        )
+        f_base_actions = (
+            None
+            if local_ci
+            else pool.submit(check_actions, api, repo, base_sha, args.base_event)
+        )
+        f_base_statuses = pool.submit(
+            check_statuses, api, repo, base_sha, args.ignore_status_context
+        )
+
+        compare = f_compare.result()
+        if f_head_tree is not None:
+            head_tree_sha = f_head_tree.result()
+        if f_base_tree is not None:
+            base_tree_sha = f_base_tree.result()
+        head_status_problems = f_head_statuses.result()
+        base_status_problems = f_base_statuses.result()
+        if local_ci:
+            head_problems, head_runs = _check_local_receipts_in_roots(
+                receipts_roots,
+                head,
+                local_jobs,
+                expected_tree_sha=head_tree_sha,
+            )
+            base_problems, _ = _check_local_receipts_in_roots(
+                receipts_roots,
+                base_sha,
+                local_jobs,
+                expected_tree_sha=base_tree_sha,
+            )
+        else:
+            assert f_head_actions is not None and f_base_actions is not None
+            head_problems, head_runs = f_head_actions.result()
+            base_problems, _ = f_base_actions.result()
+
+    behind = int(compare.get("behind_by") or 0)
+    if behind and state == "dirty":
+        reasons.append(f"behind {args.base} by {behind} with conflicts")
+    elif behind and args.require_up_to_date:
+        reasons.append(f"behind {args.base} by {behind} (--require-up-to-date)")
+
     reasons += [f"head: {p}" for p in head_problems]
-    reasons += [
-        f"head: {p}"
-        for p in check_statuses(api, repo, head, args.ignore_status_context)
-    ]
-
-    if local_ci:
-        base_problems, _ = _check_local_receipts_in_roots(
-            receipts_roots,
-            base_sha,
-            local_jobs,
-            expected_tree_sha=base_tree_sha,
-        )
-    else:
-        base_problems, _ = check_actions(api, repo, base_sha, args.base_event)
+    reasons += [f"head: {p}" for p in head_status_problems]
     reasons += [f"{args.base}@{_short(base_sha)}: {p}" for p in base_problems]
-    reasons += [
-        f"{args.base}@{_short(base_sha)}: {p}"
-        for p in check_statuses(api, repo, base_sha, args.ignore_status_context)
-    ]
+    reasons += [f"{args.base}@{_short(base_sha)}: {p}" for p in base_status_problems]
 
     if reasons:
         return False, "; ".join(reasons)

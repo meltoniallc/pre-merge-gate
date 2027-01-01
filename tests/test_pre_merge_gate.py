@@ -630,6 +630,23 @@ class LocalCiPreMergeGateTest(unittest.TestCase):
         self.assertEqual(code, 0, line)
         self.assertIn("1 local receipt(s) green", line)
 
+    def test_malformed_local_verify_steps_report_failure(self):
+        for malformed in (None, "invalid", 3, [], True):
+            with self.subTest(step=malformed):
+                problems, _ = gate._check_verify_receipt(
+                    {
+                        "schema": gate.LOCAL_VERIFY_SCHEMA,
+                        "commit": HEAD,
+                        "result": "PASS",
+                        "steps": [malformed],
+                    },
+                    HEAD,
+                )
+                self.assertEqual(
+                    problems,
+                    ["local verify receipt had failed step(s): malformed step"],
+                )
+
     def test_local_verify_receipt_passes_and_failed_step_fails(self):
         with tempfile.TemporaryDirectory() as tmp:
             receipts = Path(tmp)

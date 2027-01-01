@@ -441,7 +441,7 @@ def _check_verify_receipt(
         problems.append("local verify receipt has no recorded steps")
     else:
         failed = [
-            str(step.get("name") or "unnamed")
+            (str(step.get("name") or "unnamed") if isinstance(step, dict) else "malformed step")
             for step in steps
             if not isinstance(step, dict) or step.get("passed") is not True
         ]
